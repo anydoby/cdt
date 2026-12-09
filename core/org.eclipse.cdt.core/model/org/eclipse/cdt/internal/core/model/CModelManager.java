@@ -794,15 +794,36 @@ public class CModelManager implements IResourceChangeListener, IContentTypeChang
 		if (project != null) {
 			ICProject cproject = create(project);
 			if (cproject != null) {
-				if (binaryParsersMap.remove(project) != null) {
+				BinaryParserConfig[] oldParsers = binaryParsersMap.remove(project);
+				if (oldParsers != null) {
 					// Fired and ICElementDelta.PARSER_CHANGED
 					CElementDelta delta = new CElementDelta(getCModel());
 					delta.binaryParserChanged(cproject);
 					registerCModelDelta(delta);
 					fire(ElementChangedEvent.POST_CHANGE);
+
+					// The last search for binaries used the old parsers. For example, a
+					// Core Build configuration can give its parsers only after that search.
+					if (!getParserIds(oldParsers).equals(getParserIds(getBinaryParser(project)))) {
+						BinaryRunner runner;
+						synchronized (binaryRunners) {
+							runner = binaryRunners.get(project);
+						}
+						if (runner != null) {
+							runner.start();
+						}
+					}
 				}
 			}
 		}
+	}
+
+	private static List<String> getParserIds(BinaryParserConfig[] parsers) {
+		List<String> ids = new ArrayList<>(parsers.length);
+		for (BinaryParserConfig parser : parsers) {
+			ids.add(parser != null ? parser.getId() : null);
+		}
+		return ids;
 	}
 
 	public BinaryRunner getBinaryRunner(ICProject cproject) {

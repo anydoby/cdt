@@ -17,12 +17,16 @@ import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
 import org.eclipse.cdt.core.CCProjectNature;
+import org.eclipse.cdt.core.CCorePlugin;
 import org.eclipse.cdt.core.CProjectNature;
+import org.eclipse.cdt.core.build.ICBuildConfiguration;
+import org.eclipse.cdt.core.build.ICBuildConfigurationManager;
 import org.eclipse.cdt.core.dom.IPDOMManager;
 import org.eclipse.cdt.core.model.CoreModel;
 import org.eclipse.cdt.core.model.ElementChangedEvent;
@@ -637,6 +641,45 @@ public class CModelTests extends TestCase {
 			importOp.run(new NullProgressMonitor());
 		} catch (Exception e) {
 			throw new CoreException(new Status(IStatus.ERROR, CTestPlugin.PLUGIN_ID, 0, "Import Interrupted", e));
+		}
+	}
+
+	/**
+	 * A Core Build configuration can give the binary parser after the first search
+	 * for binaries, for example while the workbench starts. Then the binaries must
+	 * be searched again.
+	 */
+	public void testBinariesFoundAfterCoreBuildConfigurationAdded() throws Exception {
+		ICProject testProject = CProjectHelper.createCProject("coreBuildBinaryParser", "none",
+				IPDOMManager.ID_NO_INDEXER);
+		if (testProject == null) {
+			fail("Unable to create project");
+		}
+		IProject project = testProject.getProject();
+		try {
+			// No binary parser in the project description: the first search finds no binary.
+			ICProjectDescription desc = CCorePlugin.getDefault().getProjectDescription(project);
+			desc.getDefaultSettingConfiguration().remove(CCorePlugin.BINARY_PARSER_UNIQ_ID);
+			CCorePlugin.getDefault().setProjectDescription(project, desc);
+			importSourcesFromPlugin(testProject, CTestPlugin.getDefault().getBundle(), "resources/exe/x86/o");
+			IBinaryContainer bin = testProject.getBinaryContainer();
+			assertEquals(0, bin.getBinaries().length);
+
+			// The Core Build configuration gives the default binary parser.
+			ICBuildConfiguration cconfig = (ICBuildConfiguration) Proxy.newProxyInstance(getClass().getClassLoader(),
+					new Class<?>[] { ICBuildConfiguration.class }, (proxy, method, args) -> switch (method.getName()) {
+					case "getBinaryParserIds" -> List.of(CCorePlugin.DEFAULT_BINARY_PARSER_UNIQ_ID);
+					case "equals" -> proxy == args[0];
+					case "hashCode" -> System.identityHashCode(proxy);
+					case "toString" -> "test build configuration";
+					default -> method.getReturnType() == boolean.class ? Boolean.FALSE : null;
+					});
+			CCorePlugin.getService(ICBuildConfigurationManager.class)
+					.addBuildConfiguration(project.getActiveBuildConfig(), cconfig);
+
+			assertEquals(1, bin.getBinaries().length);
+		} finally {
+			project.delete(true, true, monitor);
 		}
 	}
 

@@ -19,9 +19,14 @@ import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.function.Function;
 
 import org.eclipse.cdt.core.CCorePlugin;
+import org.eclipse.cdt.core.build.CBuildConfiguration;
+import org.eclipse.cdt.core.build.ICBuildConfiguration;
 import org.eclipse.cdt.core.model.CModelException;
 import org.eclipse.cdt.core.model.CoreModel;
 import org.eclipse.cdt.core.model.IBinary;
@@ -33,6 +38,7 @@ import org.eclipse.cdt.debug.core.ICDTLaunchConfigurationConstants;
 import org.eclipse.cdt.debug.core.executables.Executable;
 import org.eclipse.cdt.debug.ui.CDebugUIPlugin;
 import org.eclipse.cdt.ui.CElementLabelProvider;
+import org.eclipse.core.resources.IBuildConfiguration;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IResource;
@@ -347,15 +353,40 @@ public class CApplicationLaunchShortcut implements ILaunchShortcut2 {
 							e.getMessage());
 					return;
 				}
-				int count = results.size();
+				List<IBinary> binaries = results;
+				IFile sourceFile = getSourceFile(elements);
+				if (sourceFile != null) {
+					// Prefer the program that has the name of the source file
+					IProject project = sourceFile.getProject();
+					String programName = sourceFile.getFullPath().removeFileExtension().lastSegment();
+					List<IBinary> named = binaries.stream().filter(b -> isProgramNamed(b.getPath(), programName))
+							.toList();
+					if (!named.isEmpty()) {
+						binaries = preferBuildOutputForMode(project, named, IBinary::getPath, mode);
+					} else {
+						// The binary is not known (yet): use the launch configurations of the program
+						Map<ILaunchConfiguration, IPath> programs = findLaunchConfigurations(project, programName);
+						if (!programs.isEmpty()) {
+							List<ILaunchConfiguration> configs = preferBuildOutputForMode(project,
+									new ArrayList<>(programs.keySet()), programs::get, mode);
+							ILaunchConfiguration config = configs.size() == 1 ? configs.get(0)
+									: chooseConfiguration(configs, mode);
+							if (config != null) {
+								DebugUITools.launch(config, mode);
+							}
+							return;
+						}
+					}
+				}
+				int count = binaries.size();
 				if (count == 0) {
 					MessageDialog.openError(getShell(),
 							LaunchMessages.getString("CApplicationLaunchShortcut.Application_Launcher"), //$NON-NLS-1$
 							LaunchMessages.getString("CApplicationLaunchShortcut.Launch_failed_no_binaries")); //$NON-NLS-1$
 				} else if (count > 1) {
-					bin = chooseBinary(results, mode);
+					bin = chooseBinary(binaries, mode);
 				} else {
-					bin = results.get(0);
+					bin = binaries.get(0);
 				}
 			}
 			if (bin != null) {
@@ -368,17 +399,117 @@ public class CApplicationLaunchShortcut implements ILaunchShortcut2 {
 		}
 	}
 
+	/**
+	 * Returns the source file to launch, or <code>null</code> if the elements
+	 * are not exactly one C or C++ file.
+	 */
+	private static IFile getSourceFile(Object[] elements) {
+		if (elements.length == 1 && elements[0] instanceof IAdaptable adaptable
+				&& adaptable.getAdapter(IResource.class) instanceof IFile file
+				&& CoreModel.isValidTranslationUnitName(file.getProject(), file.getName())) {
+			return file;
+		}
+		return null;
+	}
+
+	/**
+	 * Returns <code>true</code> if the program at the path has the name, with or
+	 * without the <code>.exe</code> extension.
+	 */
+	private static boolean isProgramNamed(IPath path, String name) {
+		String lastSegment = path != null ? path.lastSegment() : null;
+		return lastSegment != null && (lastSegment.equals(name) || lastSegment.equalsIgnoreCase(name + ".exe")); //$NON-NLS-1$
+	}
+
+	/**
+	 * Returns the local launch configurations of the project that start the
+	 * program with the name, with the workspace path of the program, or
+	 * <code>null</code> if the program is not in the project. A configuration
+	 * whose program is in the project but does not exist is not returned.
+	 */
+	private Map<ILaunchConfiguration, IPath> findLaunchConfigurations(IProject project, String programName) {
+		Map<ILaunchConfiguration, IPath> programs = new LinkedHashMap<>();
+		ILaunchConfiguration[] configs;
+		try {
+			configs = getLaunchManager().getLaunchConfigurations(getCLaunchConfigType());
+		} catch (CoreException e) {
+			CDebugUIPlugin.log(e);
+			return programs;
+		}
+		for (ILaunchConfiguration config : configs) {
+			try {
+				if (config.getAttribute(CONNECTION_URI, (String) null) != null
+						|| !project.getName().equals(CDebugUtils.getProjectName(config))) {
+					continue;
+				}
+				IPath programPath = CDebugUtils.getProgramPath(config);
+				if (!isProgramNamed(programPath, programName)) {
+					continue;
+				}
+				if (programPath.isAbsolute()) {
+					programs.put(config, null);
+				} else if (project.getFile(programPath).exists()) {
+					programs.put(config, project.getFile(programPath).getFullPath());
+				}
+			} catch (CoreException e) {
+				CDebugUIPlugin.log(e);
+			}
+		}
+		return programs;
+	}
+
+	/**
+	 * Returns the items that are in the build folder of a Core Build configuration
+	 * for the launch mode, for example the "run" or the "debug" build. If no item
+	 * is in such a folder, returns all items.
+	 */
+	private static <T> List<T> preferBuildOutputForMode(IProject project, List<T> items, Function<T, IPath> fullPath,
+			String mode) {
+		List<IPath> buildFolders = new ArrayList<>();
+		IBuildConfiguration[] buildConfigs;
+		try {
+			buildConfigs = project.getBuildConfigs();
+		} catch (CoreException e) {
+			CDebugUIPlugin.log(e);
+			return items;
+		}
+		for (IBuildConfiguration buildConfig : buildConfigs) {
+			try {
+				ICBuildConfiguration cconfig = buildConfig.getAdapter(ICBuildConfiguration.class);
+				if (cconfig instanceof CBuildConfiguration cbuildConfig && mode.equals(cconfig.getLaunchMode())) {
+					buildFolders.add(cbuildConfig.getBuildContainer().getFullPath());
+				}
+			} catch (CoreException e) {
+				CDebugUIPlugin.log(e);
+			}
+		}
+		List<T> preferred = items.stream().filter(item -> {
+			IPath path = fullPath.apply(item);
+			return path != null && buildFolders.stream().anyMatch(folder -> folder.isPrefixOf(path));
+		}).toList();
+		return preferred.isEmpty() ? items : preferred;
+	}
+
 	@Override
 	public ILaunchConfiguration[] getLaunchConfigurations(ISelection selection) {
-		// This returns null so the platform will use the ILaunchShortcut behavior
-		// and get the configurations based on the project resource association.
+		// For a source file, the configuration depends on the launch mode: the
+		// debug and run builds put their programs in different folders. The
+		// platform does not give the mode here, so return no configurations.
+		// Then the platform calls launch(..., mode) and that finds the program
+		// for the mode. For other elements, return null so that the platform
+		// gets the configurations from the project.
+		if (selection instanceof IStructuredSelection structured && getSourceFile(structured.toArray()) != null) {
+			return new ILaunchConfiguration[0];
+		}
 		return null;
 	}
 
 	@Override
 	public ILaunchConfiguration[] getLaunchConfigurations(IEditorPart editorpart) {
-		// This returns null so the platform will use the ILaunchShortcut behavior
-		// and get the configurations based on the project resource association.
+		// See getLaunchConfigurations(ISelection).
+		if (getSourceFile(new Object[] { editorpart.getEditorInput() }) != null) {
+			return new ILaunchConfiguration[0];
+		}
 		return null;
 	}
 
